@@ -35,7 +35,7 @@ app = FastAPI(title="Automated Hybrid Fake Profile Detection API")
 # For production, replace "*" with your actual frontend domain.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["https://veri-shield-nine.vercel.app"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
