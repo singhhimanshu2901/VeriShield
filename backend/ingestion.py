@@ -4,22 +4,28 @@ ingestion.py
 Module 1: Ingestion Layer.
 
 Responsible for collecting PUBLIC, PERMITTED profile artifacts from a given
-profile URL: page DOM/metadata, Open Graph tags, bio text, follower/following
-counts (where visible), and the avatar image bytes.
+profile URL: page metadata, Open Graph tags, bio text, and the avatar image
+bytes.
+
+Lightweight version: uses only HTTPX + BeautifulSoup (no headless browser).
+This keeps memory usage low enough to run on free-tier hosting (e.g. Render
+free plan, 512MB RAM). The trade-off is that JavaScript-rendered content
+(some modern single-page-app profile pages) may not be fully visible --
+only what's present in the initial server-rendered HTML/meta tags.
 
 IMPORTANT (responsible-use note):
 This module intentionally does NOT attempt to bypass logins, CAPTCHAs, rate
 limits, or any anti-bot / security control. It only reads what a normal
-browser would see on a public page. Only use this on profiles/platforms you
-are authorized to audit and in compliance with the platform's terms of
+HTTP client would see on a public page. Only use this on profiles/platforms
+you are authorized to audit and in compliance with the platform's terms of
 service, robots policy, and applicable law.
 """
 
 from dataclasses import dataclass, field
 from typing import Optional
+
 import httpx
 from bs4 import BeautifulSoup
-from playwright.sync_api import sync_playwright
 
 from config import settings
 
@@ -52,33 +58,23 @@ def _extract_open_graph(soup: BeautifulSoup) -> dict:
 
 def fetch_profile_html(url: str) -> str:
     """
-    Load a public profile page with a real browser engine (Playwright) so
-    that JavaScript-rendered content is captured, then return the rendered
-    HTML. Falls back to a plain HTTPX GET if browser automation is
-    unavailable in the current environment.
+    Load a public profile page with a plain HTTP GET request and return the
+    raw HTML. This will not execute JavaScript, so heavily client-rendered
+    pages may return limited content -- but metadata / Open Graph tags are
+    still typically present server-side for link-preview purposes.
     """
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(user_agent=settings.USER_AGENT)
-            page.goto(url, timeout=settings.REQUEST_TIMEOUT_SECONDS * 1000)
-            html = page.content()
-            browser.close()
-            return html
-    except Exception:
-        # Fallback: simple HTTP GET (no JS rendering)
-        with httpx.Client(
-            timeout=settings.REQUEST_TIMEOUT_SECONDS,
-            headers={"User-Agent": settings.USER_AGENT},
-            follow_redirects=True,
-        ) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            return resp.text
+    with httpx.Client(
+        timeout=settings.REQUEST_TIMEOUT_SECONDS,
+        headers={"User-Agent": settings.USER_AGENT},
+        follow_redirects=True,
+    ) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        return resp.text
 
 
 def fetch_avatar_bytes(avatar_url: str) -> Optional[bytes]:
-    """Download avatar image bytes for later vision-based feature extraction."""
+    """Download avatar image bytes for later lightweight feature extraction."""
     if not avatar_url:
         return None
     try:

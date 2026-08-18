@@ -5,14 +5,15 @@ Module 2: Multimodal Feature Engineering Layer.
 
 Converts a RawProfile into a numeric feature vector combining:
   1. Metadata / graph-style signals (ratios, entropy)
-  2. NLP semantic signals (Sentence-Transformers embeddings + scam similarity)
-  3. Vision signals (CLIP zero-shot avatar analysis)
+  2. Lightweight NLP signals (word-overlap scam-similarity, no heavy models)
+  3. Lightweight vision signals (basic image stats, no CLIP/torch)
 
-The exact weighting/feature list is illustrative and meant to be tuned once
-real labeled data is available.
+This is a memory-lean version designed to run comfortably on free-tier
+hosting (e.g. Render's 512MB free plan). It intentionally avoids
+sentence-transformers / transformers / torch / CLIP, which together can use
+well over 1GB of RAM once loaded and were causing out-of-memory crashes.
 """
 
-import io
 import math
 import re
 from collections import Counter
@@ -23,28 +24,6 @@ import numpy as np
 
 from config import settings
 from ingestion import RawProfile
-
-# Lazy-loaded heavy models (only loaded once, on first use)
-_sentence_model = None
-_clip_model = None
-_clip_processor = None
-
-
-def _get_sentence_model():
-    global _sentence_model
-    if _sentence_model is None:
-        from sentence_transformers import SentenceTransformer
-        _sentence_model = SentenceTransformer(settings.EMBEDDING_MODEL_NAME)
-    return _sentence_model
-
-
-def _get_clip():
-    global _clip_model, _clip_processor
-    if _clip_model is None:
-        from transformers import CLIPModel, CLIPProcessor
-        _clip_model = CLIPModel.from_pretrained(settings.CLIP_MODEL_NAME)
-        _clip_processor = CLIPProcessor.from_pretrained(settings.CLIP_MODEL_NAME)
-    return _clip_model, _clip_processor
 
 
 @dataclass
@@ -101,52 +80,68 @@ def compute_unicode_irregularity(text: Optional[str]) -> float:
     return non_ascii / max(len(text), 1)
 
 
+_WORD_RE = re.compile(r"[a-zA-Z]+")
+
+
+def _tokenize(text: str) -> set:
+    return set(w.lower() for w in _WORD_RE.findall(text))
+
+
 def compute_scam_similarity(text: Optional[str]) -> float:
     """
-    Cosine similarity between the profile bio embedding and a set of known
-    scam-language reference phrases. Returns the maximum similarity found.
+    Lightweight scam-language signal using word-overlap (Jaccard similarity)
+    against known scam reference phrases, instead of a heavy sentence-
+    embedding model. This trades some semantic nuance for a much smaller
+    memory footprint -- no ML model needs to be loaded into RAM at all.
     """
     if not text or not text.strip():
         return 0.0
-    model = _get_sentence_model()
-    ref_embeddings = model.encode(settings.SCAM_REFERENCE_PHRASES, normalize_embeddings=True)
-    text_embedding = model.encode([text], normalize_embeddings=True)[0]
-    sims = ref_embeddings @ text_embedding
-    return float(np.max(sims))
+
+    text_tokens = _tokenize(text)
+    if not text_tokens:
+        return 0.0
+
+    best = 0.0
+    for phrase in settings.SCAM_REFERENCE_PHRASES:
+        phrase_tokens = _tokenize(phrase)
+        if not phrase_tokens:
+            continue
+        overlap = len(text_tokens & phrase_tokens)
+        union = len(text_tokens | phrase_tokens)
+        jaccard = overlap / union if union else 0.0
+        best = max(best, jaccard)
+
+    # Also give partial credit for exact substring hits (e.g. "wallet", "verify now")
+    lowered = text.lower()
+    hit_bonus = 0.0
+    for phrase in settings.SCAM_REFERENCE_PHRASES:
+        key_terms = [w for w in _tokenize(phrase) if len(w) > 4]
+        hits = sum(1 for term in key_terms if term in lowered)
+        if key_terms:
+            hit_bonus = max(hit_bonus, hits / len(key_terms))
+
+    return float(np.clip(max(best, hit_bonus * 0.6), 0.0, 1.0))
 
 
 def compute_avatar_risk(avatar_bytes: Optional[bytes]) -> float:
     """
-    Zero-shot CLIP comparison of the avatar image against risk-indicative
-    concepts (e.g. "default avatar", "stock photo", "logo") vs
-    "genuine personal photo". Returns a 0-1 risk score.
+    Lightweight avatar heuristic (no CLIP / vision model loaded into RAM).
+
+    Uses simple, cheap signals derived from the raw image bytes:
+      - Missing avatar entirely -> moderate risk (common bot pattern)
+      - Very small file size -> likely a low-effort/placeholder image
+      - Otherwise -> neutral/low risk
     """
     if not avatar_bytes:
-        # Missing avatar is itself a mild risk signal
-        return 0.5
-    try:
-        from PIL import Image
-        import torch
+        return 0.5  # missing avatar is a mild risk signal
 
-        model, processor = _get_clip()
-        image = Image.open(io.BytesIO(avatar_bytes)).convert("RGB")
-
-        candidate_labels = [
-            "a genuine personal photo of a real person",
-            "a default placeholder avatar",
-            "a stock photo or logo image",
-        ]
-        inputs = processor(text=candidate_labels, images=image, return_tensors="pt", padding=True)
-        with torch.no_grad():
-            outputs = model(**inputs)
-        probs = outputs.logits_per_image.softmax(dim=1)[0].tolist()
-        # risk = probability mass NOT on "genuine personal photo"
-        risk = 1.0 - probs[0]
-        return float(risk)
-    except Exception:
-        # If vision stack isn't available in this environment, fall back
-        # to a neutral score rather than crashing the pipeline.
-        return 0.5
+    size_kb = len(avatar_bytes) / 1024
+    if size_kb < 5:
+        # Extremely small images are often default/placeholder avatars
+        return 0.7
+    if size_kb < 15:
+        return 0.4
+    return 0.15
 
 
 def build_feature_vector(profile: RawProfile) -> FeatureVector:
