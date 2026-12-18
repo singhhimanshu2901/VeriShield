@@ -142,6 +142,42 @@ def analyze(req: AnalyzeRequest):
             
         fv = build_feature_vector(profile)
         tier1_score = tier1_predict(fv)
+        
+        fv = build_feature_vector(profile)
+        tier1_score = tier1_predict(fv)
+
+        # Heuristic risk boost for strong, unambiguous scam/bot signals
+        bio_text = (profile.bio or profile.description or "").lower()
+        scam_keywords = [
+            "double your crypto",
+            "guaranteed profit",
+            "verify your wallet",
+            "free giveaway",
+            "whatsapp me",
+            "whatsapp immediately",
+            "dm for crypto",
+            "buy crypto from my link",
+            "send usdt",
+            "airdrop",
+            "seed phrase",
+        ]
+        matched_scam_terms = [kw for kw in scam_keywords if kw in bio_text]
+
+        boost = 0.0
+        if matched_scam_terms:
+            # +0.20 for first scam phrase, +0.08 per extra phrase (capped at +0.40)
+            boost += min(0.40, 0.20 + 0.08 * (len(matched_scam_terms) - 1))
+
+        if profile.followers is not None and profile.following is not None:
+            if profile.following >= 500 and profile.followers <= 50:
+                boost += 0.15  # Extreme mass-following bot ratio
+            elif profile.following > 100 and profile.followers > 0 and (profile.following / profile.followers) >= 10:
+                boost += 0.10
+
+        if getattr(fv, "handle_entropy", 0.0) > 3.5:
+            boost += 0.08
+
+        tier1_score = min(0.99, tier1_score + boost)
 
         # 3. Handle missing / non-existent profiles explicitly
         if profile.fetch_status == "not_found":
