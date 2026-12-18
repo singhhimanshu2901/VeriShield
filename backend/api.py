@@ -2,20 +2,14 @@
 api.py
 ------
 FastAPI wrapper around the detection pipeline (ingestion -> features ->
-tier1 -> tier2 -> persistence), exposing it as a REST API so the React
-frontend and Chrome extension can call it.
+tier1 -> tier2 -> persistence).
 
-Matches the frontend's contract exactly:
-  POST /api/analyze
-  Request body:  { "platform": "instagram", "search_type": "username" | "profile_link", "value": "..." }
-  Response body: { platform, tier1_score, escalated, threat_type,
-                    recommended_action, evidence_points, snapshot_id, timestamp }
-
-Run:
-    uvicorn api:app --reload --port 8000
+Ensures non-existent, invalid, or scrape-blocked profiles are NEVER
+falsely labeled as "clean".
 """
 
 import datetime as dt
+import re
 import traceback
 
 from fastapi import FastAPI, HTTPException
@@ -29,9 +23,8 @@ from ingestion import ingest_profile
 from tier1_model import predict as tier1_predict
 from tier2_gemini import analyze_with_gemini
 
-app = FastAPI(title="VeriShield Hybrid Fake Profile Detection API", version="1.0.0")
+app = FastAPI(title="VeriShield Hybrid Fake Profile Detection API", version="1.0.1")
 
-# Allow the Vercel frontend, local Vite dev server, and Chrome extensions
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -59,47 +52,150 @@ PLATFORM_URL_TEMPLATES = {
     "linkedin": "https://www.linkedin.com/in/{username}/",
 }
 
+VALID_HANDLE_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 
-def resolve_profile_url(platform: str, search_type: str, value: str) -> str:
-    """Turns a (platform, search_type, value) triple into a concrete profile URL."""
+
+def resolve_profile_url(platform: str, search_type: str, value: str) -> tuple[str, str]:
+    """Returns (url, handle)."""
     value = value.strip()
     if search_type == "profile_link":
         if not (value.startswith("http://") or value.startswith("https://")):
             raise HTTPException(status_code=400, detail="Profile link must be a valid URL.")
-        return value
+        return value, value.rstrip("/").split("/")[-1].lstrip("@")
 
     if search_type == "username":
         username = value.lstrip("@")
         template = PLATFORM_URL_TEMPLATES.get(platform)
         if not template:
             raise HTTPException(status_code=400, detail=f"Unsupported platform: {platform}")
-        return template.format(username=username)
+        return template.format(username=username), username
 
     raise HTTPException(status_code=400, detail=f"Unsupported search_type: {search_type}")
 
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "service": "verishield", "version": "1.0.0"}
+    return {"status": "ok", "service": "verishield", "version": "1.0.1"}
 
 
 @app.post("/api/analyze")
 def analyze(req: AnalyzeRequest):
     try:
-        url = resolve_profile_url(req.platform, req.search_type, req.value)
+        url, handle = resolve_profile_url(req.platform, req.search_type, req.value)
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
 
-        # --- Pipeline (same steps as main.py) ---
+        # 1. Catch syntactically invalid usernames immediately (e.g. commas, quotes, slashes)
+        if req.search_type == "username" and not VALID_HANDLE_RE.match(handle):
+            verdict = {
+                "threat_type": "invalid_handle",
+                "confidence": 0.95,
+                "evidence_points": [
+                    f"Handle '@{handle}' contains invalid characters or formatting for {req.platform}.",
+                    "Account is unlikely to exist in this form or may be obfuscated.",
+                ],
+                "recommended_action": "flag_for_review",
+            }
+            snapshot_id = save_analysis_result(
+                url=url,
+                raw_metadata={"handle": handle, "fetch_status": "invalid_handle"},
+                features={},
+                tier1_score=0.90,
+                threshold=settings.ESCALATION_THRESHOLD,
+                escalated=True,
+                forensic_verdict=verdict,
+            )
+            return {
+                "profile_url": url,
+                "platform": req.platform,
+                "snapshot_id": snapshot_id,
+                "tier1_score": 0.90,
+                "escalated": True,
+                "threat_type": verdict["threat_type"],
+                "confidence": verdict["confidence"],
+                "evidence_points": verdict["evidence_points"],
+                "recommended_action": verdict["recommended_action"],
+                "timestamp": now_iso,
+            }
+
+        # 2. Normal pipeline
         profile = ingest_profile(url)
         fv = build_feature_vector(profile)
         tier1_score = tier1_predict(fv)
-        escalated = tier1_score >= settings.ESCALATION_THRESHOLD
 
+        # 3. Handle missing / non-existent profiles explicitly
+        if profile.fetch_status == "not_found":
+            verdict = {
+                "threat_type": "not_found",
+                "confidence": 0.90,
+                "evidence_points": [
+                    f"Profile '{url}' returned HTTP 404 or 'Page Not Found'.",
+                    "This username likely does not exist on the selected platform.",
+                ],
+                "recommended_action": "verify_handle",
+            }
+            snapshot_id = save_analysis_result(
+                url=url,
+                raw_metadata={"title": profile.title, "fetch_status": "not_found"},
+                features=fv.as_dict(),
+                tier1_score=tier1_score,
+                threshold=settings.ESCALATION_THRESHOLD,
+                escalated=False,
+                forensic_verdict=verdict,
+            )
+            return {
+                "profile_url": url,
+                "platform": req.platform,
+                "snapshot_id": snapshot_id,
+                "tier1_score": round(float(tier1_score), 4),
+                "escalated": False,
+                "threat_type": verdict["threat_type"],
+                "confidence": verdict["confidence"],
+                "evidence_points": verdict["evidence_points"],
+                "recommended_action": verdict["recommended_action"],
+                "timestamp": now_iso,
+            }
+
+        # 4. Handle platform login-walls / scrape blocks honestly (never mark "clean")
+        if profile.fetch_status in ("blocked", "error") and not profile.description:
+            verdict = {
+                "threat_type": "unverified_blocked",
+                "confidence": 0.40,
+                "evidence_points": [
+                    f"Platform '{req.platform}' restricted automated public access (status: {profile.fetch_status}).",
+                    "Score below reflects handle-level signals only; manual verification or Chrome extension scan recommended.",
+                ],
+                "recommended_action": "flag_for_review",
+            }
+            snapshot_id = save_analysis_result(
+                url=url,
+                raw_metadata={"title": profile.title, "fetch_status": profile.fetch_status},
+                features=fv.as_dict(),
+                tier1_score=tier1_score,
+                threshold=settings.ESCALATION_THRESHOLD,
+                escalated=True,
+                forensic_verdict=verdict,
+            )
+            return {
+                "profile_url": url,
+                "platform": req.platform,
+                "snapshot_id": snapshot_id,
+                "tier1_score": round(float(tier1_score), 4),
+                "escalated": True,
+                "threat_type": verdict["threat_type"],
+                "confidence": verdict["confidence"],
+                "evidence_points": verdict["evidence_points"],
+                "recommended_action": verdict["recommended_action"],
+                "timestamp": now_iso,
+            }
+
+        # 5. Full Tier-1 + Tier-2 analysis for successfully fetched profiles
+        escalated = tier1_score >= settings.ESCALATION_THRESHOLD
         forensic_verdict = None
         if escalated:
             try:
-                verdict = analyze_with_gemini(profile, fv, tier1_score)
-                if verdict:
-                    forensic_verdict = verdict.model_dump()
+                verdict_obj = analyze_with_gemini(profile, fv, tier1_score)
+                if verdict_obj:
+                    forensic_verdict = verdict_obj.model_dump()
                 else:
                     forensic_verdict = {
                         "threat_type": "other",
@@ -108,7 +204,6 @@ def analyze(req: AnalyzeRequest):
                         "recommended_action": "flag_for_review",
                     }
             except RuntimeError:
-                # No LLM API key configured — degrade gracefully instead of failing the request.
                 forensic_verdict = {
                     "threat_type": "unknown",
                     "confidence": 0.0,
@@ -124,6 +219,7 @@ def analyze(req: AnalyzeRequest):
                 "title": profile.title,
                 "description": profile.description,
                 "og_tags": profile.og_tags,
+                "fetch_status": profile.fetch_status,
             },
             features=fv.as_dict(),
             tier1_score=tier1_score,
@@ -146,7 +242,7 @@ def analyze(req: AnalyzeRequest):
             "recommended_action": (forensic_verdict or {}).get(
                 "recommended_action", "no_action" if not escalated else "flag_for_review"
             ),
-            "timestamp": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "timestamp": now_iso,
         }
 
     except HTTPException:
