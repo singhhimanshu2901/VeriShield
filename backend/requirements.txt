@@ -10,3 +10,4 @@ free-llm-router>=0.3.1
 fastapi>=0.111.0
 uvicorn[standard]>=0.30.0
 psycopg2-binary>=2.9.9
+psycopg[binary]>=3.1.0
