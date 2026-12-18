@@ -155,20 +155,32 @@ def analyze(req: AnalyzeRequest):
                 "timestamp": now_iso,
             }
 
-        # 4. Handle platform login-walls / scrape blocks honestly (never mark "clean")
-        if profile.fetch_status in ("blocked", "error") and not profile.description:
+        # 4. Handle platform login-walls / JS-shell pages / scrape blocks honestly
+        #    If Instagram/X returns HTTP 200 with no description and no avatar,
+        #    we could not verify the account's existence or real content.
+        is_empty_shell = (
+            not profile.description
+            and not profile.avatar_url
+            and profile.followers is None
+        )
+        if profile.fetch_status in ("blocked", "error") or is_empty_shell:
             verdict = {
                 "threat_type": "unverified_blocked",
-                "confidence": 0.40,
+                "confidence": 0.45,
                 "evidence_points": [
-                    f"Platform '{req.platform}' restricted automated public access (status: {profile.fetch_status}).",
-                    "Score below reflects handle-level signals only; manual verification or Chrome extension scan recommended.",
+                    f"Platform '{req.platform}' did not expose public profile metadata (status: {profile.fetch_status}).",
+                    "Account existence and bio could not be confirmed via server-side fetch.",
+                    "Score reflects handle-level signals only; use Chrome extension or manual review.",
                 ],
                 "recommended_action": "flag_for_review",
             }
             snapshot_id = save_analysis_result(
                 url=url,
-                raw_metadata={"title": profile.title, "fetch_status": profile.fetch_status},
+                raw_metadata={
+                    "title": profile.title,
+                    "fetch_status": profile.fetch_status,
+                    "is_empty_shell": is_empty_shell,
+                },
                 features=fv.as_dict(),
                 tier1_score=tier1_score,
                 threshold=settings.ESCALATION_THRESHOLD,
