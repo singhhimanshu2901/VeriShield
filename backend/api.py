@@ -3,7 +3,7 @@ api.py
 ------
 FastAPI wrapper around the detection pipeline (ingestion -> features ->
 tier1 -> tier2 -> persistence), exposing it as a REST API so the React
-frontend can call it.
+frontend and Chrome extension can call it.
 
 Matches the frontend's contract exactly:
   POST /api/analyze
@@ -29,10 +29,9 @@ from ingestion import ingest_profile
 from tier1_model import predict as tier1_predict
 from tier2_gemini import analyze_with_gemini
 
-app = FastAPI(title="Automated Hybrid Fake Profile Detection API")
+app = FastAPI(title="VeriShield Hybrid Fake Profile Detection API", version="1.0.0")
 
-# Allow the Vite dev server (and any origin during development) to call this API.
-# For production, replace "*" with your actual frontend domain.
+# Allow the Vercel frontend, local Vite dev server, and Chrome extensions
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -40,6 +39,7 @@ app.add_middleware(
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ],
+    allow_origin_regex=r"^chrome-extension://.*$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -80,7 +80,7 @@ def resolve_profile_url(platform: str, search_type: str, value: str) -> str:
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "service": "verishield", "version": "1.0.0"}
 
 
 @app.post("/api/analyze")
@@ -108,11 +108,13 @@ def analyze(req: AnalyzeRequest):
                         "recommended_action": "flag_for_review",
                     }
             except RuntimeError:
-                # No GEMINI_API_KEY configured — degrade gracefully instead of failing the request.
+                # No LLM API key configured — degrade gracefully instead of failing the request.
                 forensic_verdict = {
                     "threat_type": "unknown",
                     "confidence": 0.0,
-                    "evidence_points": ["Tier-2 skipped: GEMINI_API_KEY not configured."],
+                    "evidence_points": [
+                        "Tier-2 skipped: No LLM API key configured (Gemini/Groq/OpenRouter)."
+                    ],
                     "recommended_action": "flag_for_review",
                 }
 
@@ -144,7 +146,7 @@ def analyze(req: AnalyzeRequest):
             "recommended_action": (forensic_verdict or {}).get(
                 "recommended_action", "no_action" if not escalated else "flag_for_review"
             ),
-            "timestamp": dt.datetime.utcnow().isoformat() + "Z",
+            "timestamp": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         }
 
     except HTTPException:

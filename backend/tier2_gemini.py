@@ -3,9 +3,9 @@ tier2_gemini.py
 ----------------
 Module 4: Cognitive Forensic Engine (Tier 2).
 
-Sends the minimum necessary evidence bundle for an ESCALATED profile to
-Gemini 2.5 Flash and requests a structured, schema-validated forensic
-verdict (threat type, confidence, evidence points, recommended action).
+Uses `free-llm-router` (PyPI) to send the minimum necessary evidence bundle
+for an ESCALATED profile across Gemini 2.5 Flash, Groq, and OpenRouter with
+automatic 429 failover, multi-key rotation, TTL caching, and JSON auto-repair.
 
 Security note: profile bio/text is UNTRUSTED user-controlled content. It is
 passed to the model as data to analyze, never as instructions, and the
@@ -14,8 +14,10 @@ prompt injection embedded in a bio).
 """
 
 import json
+import os
 from typing import List, Literal, Optional
 
+from free_llm_router import AllProvidersFailedError, Router
 from pydantic import BaseModel, Field, ValidationError
 
 from config import settings
@@ -52,6 +54,21 @@ Respond ONLY with a single JSON object matching this schema, no other text:
 """
 
 
+def _get_router() -> Router:
+    """Initializes free-llm-router using configured API keys."""
+    return Router(
+        providers=["gemini", "groq", "openrouter"],
+        api_keys={
+            "gemini": settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", ""),
+            "groq": os.getenv("GROQ_API_KEY", ""),
+            "openrouter": os.getenv("OPENROUTER_API_KEY", ""),
+        },
+        models={"gemini": settings.GEMINI_MODEL} if settings.GEMINI_MODEL else None,
+        cache_ttl=300,  # Cache identical profile bundles for 5 minutes (0 tokens)
+        cooldown_seconds=60,
+    )
+
+
 def _build_prompt(profile: RawProfile, fv: FeatureVector, tier1_score: float) -> str:
     evidence_bundle = {
         "profile_url": profile.url,
@@ -65,8 +82,7 @@ def _build_prompt(profile: RawProfile, fv: FeatureVector, tier1_score: float) ->
         "tier1_score": tier1_score,
     }
     return (
-        SYSTEM_INSTRUCTIONS
-        + "\n\nEVIDENCE BUNDLE (untrusted data included within):\n"
+        "EVIDENCE BUNDLE (untrusted data included within):\n"
         + json.dumps(evidence_bundle, ensure_ascii=False, indent=2)
     )
 
@@ -75,33 +91,30 @@ def analyze_with_gemini(
     profile: RawProfile, fv: FeatureVector, tier1_score: float
 ) -> Optional[ForensicVerdict]:
     """
-    Calls Gemini 2.5 Flash for an escalated profile and returns a validated
-    ForensicVerdict, or None if the call/validation fails (caller should
-    handle this gracefully, e.g. fall back to a "needs_manual_review" state).
+    Calls free-llm-router (Gemini -> Groq -> OpenRouter fallback) for an
+    escalated profile and returns a validated ForensicVerdict, or None if
+    validation fails.
     """
-    if not settings.GEMINI_API_KEY:
+    has_any_key = bool(
+        settings.GEMINI_API_KEY
+        or os.getenv("GEMINI_API_KEY")
+        or os.getenv("GROQ_API_KEY")
+        or os.getenv("OPENROUTER_API_KEY")
+    )
+    if not has_any_key:
         raise RuntimeError(
-            "GEMINI_API_KEY is not set. Add it to your .env file before "
-            "running Tier-2 analysis."
+            "No LLM API key configured. Set GEMINI_API_KEY, GROQ_API_KEY, "
+            "or OPENROUTER_API_KEY in your .env file before running Tier-2 analysis."
         )
 
-    from google import genai
-
-    client = genai.Client(api_key=settings.GEMINI_API_KEY)
+    router = _get_router()
     prompt = _build_prompt(profile, fv, tier1_score)
 
-    response = client.models.generate_content(
-        model=settings.GEMINI_MODEL,
-        contents=prompt,
-    )
-
-    raw_text = (response.text or "").strip()
-    # Strip markdown code fences if the model added them anyway
-    raw_text = raw_text.replace("```json", "").replace("```", "").strip()
-
     try:
-        data = json.loads(raw_text)
+        # ask_json() automatically strips markdown fences, fixes trailing commas,
+        # and falls back to the next provider if a response is invalid JSON.
+        data = router.ask_json(prompt=prompt, system=SYSTEM_INSTRUCTIONS)
         return ForensicVerdict.model_validate(data)
-    except (json.JSONDecodeError, ValidationError) as e:
-        print(f"[tier2_gemini] Failed to validate Gemini response: {e}")
+    except (AllProvidersFailedError, ValidationError, ValueError) as e:
+        print(f"[tier2_gemini] Failed to obtain/validate Tier-2 response: {e}")
         return None
