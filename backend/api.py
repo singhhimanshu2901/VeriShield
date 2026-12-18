@@ -11,6 +11,7 @@ falsely labeled as "clean".
 import datetime as dt
 import re
 import traceback
+from ingestion import RawProfile, ingest_profile
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -39,11 +40,18 @@ app.add_middleware(
 )
 
 
+class DOMData(BaseModel):
+    title: str | None = None
+    bio: str | None = None
+    followers: int | None = None
+    following: int | None = None
+
+
 class AnalyzeRequest(BaseModel):
     platform: str
     search_type: str  # "profile_link" | "username"
     value: str
-
+    dom_data: DOMData | None = None
 
 PLATFORM_URL_TEMPLATES = {
     "instagram": "https://www.instagram.com/{username}/",
@@ -117,10 +125,20 @@ def analyze(req: AnalyzeRequest):
                 "timestamp": now_iso,
             }
 
-        # 2. Normal pipeline
-        profile = ingest_profile(url)
-        fv = build_feature_vector(profile)
-        tier1_score = tier1_predict(fv)
+        # 2. Use live DOM data from Chrome Extension if provided; otherwise scrape server-side
+        if req.dom_data and (req.dom_data.bio or req.dom_data.followers is not None):
+            profile = RawProfile(
+                url=url,
+                handle=handle,
+                title=req.dom_data.title or f"@{handle}",
+                description=req.dom_data.bio,
+                bio=req.dom_data.bio,
+                followers=req.dom_data.followers,
+                following=req.dom_data.following,
+                fetch_status="ok",
+            )
+        else:
+            profile = ingest_profile(url)
 
         # 3. Handle missing / non-existent profiles explicitly
         if profile.fetch_status == "not_found":
