@@ -171,16 +171,32 @@ def analyze(req: AnalyzeRequest):
             ]
         )
 
-        # For Instagram/Facebook/X/LinkedIn, if we got no follower count AND no real bio
-        # (either empty or generic login text), we cannot verify the account exists.
+        # 4. Handle platform login-walls, generic boilerplate, and unverified JS shells.
+        #    On Instagram/Facebook/X/LinkedIn, server-side HTML rarely exposes real
+        #    follower counts for public profiles — and non-existent pages often return
+        #    HTTP 200 with generic metadata. Never label these "clean" without real data.
+        desc_lower = (profile.description or "").lower()
+        title_lower = (profile.title or "").lower()
+
+        generic_boilerplate = any(
+            phrase in desc_lower or phrase in title_lower
+            for phrase in [
+                "create an account or log in",
+                "log in to instagram",
+                "login • instagram",
+                "sign up for instagram",
+                "page not found",
+                "isn't available",
+            ]
+        )
+
+        is_social_platform = req.platform in ("instagram", "facebook", "x", "linkedin")
+        missing_real_stats = is_social_platform and profile.followers is None
+
         is_unverified = (
             profile.fetch_status in ("blocked", "error")
             or generic_boilerplate
-            or (
-                req.platform in ("instagram", "facebook", "x", "linkedin")
-                and profile.followers is None
-                and (not profile.description or len(profile.description.strip()) < 15)
-            )
+            or missing_real_stats
         )
 
         if is_unverified:
@@ -188,7 +204,7 @@ def analyze(req: AnalyzeRequest):
                 "threat_type": "unverified_blocked",
                 "confidence": 0.45,
                 "evidence_points": [
-                    f"Platform '{req.platform}' returned a login wall or generic metadata instead of a real profile for '@{handle}'.",
+                    f"Platform '{req.platform}' did not expose verified profile stats (followers/bio) for '@{handle}'.",
                     "Account existence could not be confirmed via server-side fetch.",
                     "Score reflects handle-level signals only; verify manually or use the Chrome extension.",
                 ],
@@ -201,6 +217,7 @@ def analyze(req: AnalyzeRequest):
                     "description": profile.description,
                     "fetch_status": profile.fetch_status,
                     "generic_boilerplate": generic_boilerplate,
+                    "missing_real_stats": missing_real_stats,
                 },
                 features=fv.as_dict(),
                 tier1_score=tier1_score,
@@ -220,7 +237,7 @@ def analyze(req: AnalyzeRequest):
                 "recommended_action": verdict["recommended_action"],
                 "timestamp": now_iso,
             }
-
+            
         # 5. Full Tier-1 + Tier-2 analysis for successfully fetched profiles
         escalated = tier1_score >= settings.ESCALATION_THRESHOLD
         forensic_verdict = None
