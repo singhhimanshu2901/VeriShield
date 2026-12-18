@@ -3,14 +3,10 @@ tier1_model.py
 --------------
 Module 3: Fast Triage Engine (Tier 1).
 
-A local, low-latency gradient-boosted classifier (LightGBM) that takes a
-FeatureVector and returns P(Fake) — the estimated probability that a
-profile is deceptive/suspicious.
-
-This module also provides a `train()` helper so the model can be retrained
-on labeled data once it's available. Until trained, `predict()` falls back
-to a transparent, rule-based heuristic score so the rest of the pipeline is
-runnable end-to-end out of the box (clearly marked as a placeholder).
+Hybrid triage scorer combining the local LightGBM classifier with a
+transparent heuristic signal layer. This ensures that even when a platform
+blocks scraping (empty bio / missing follower counts), handle entropy and
+irregular-character signals still produce distinct, meaningful risk scores.
 """
 
 import os
@@ -26,24 +22,24 @@ _lgbm_model = None
 
 def _heuristic_score(fv: FeatureVector) -> float:
     """
-    Transparent placeholder scorer used ONLY when no trained model file
-    exists yet. Combines normalized signals with hand-picked weights.
-    Replace this by training a real model with `train()` on labeled data.
+    Transparent rule-based scorer combining normalized metadata, handle,
+    scam-similarity, and irregularity signals.
     """
     ratio_signal = min(fv.follower_ratio / 1000.0, 1.0) if fv.follower_ratio > 50 else 0.0
-    entropy_signal = min(fv.handle_entropy / 4.5, 1.0)
-    scam_signal = max(fv.scam_similarity, 0.0)
-    unicode_signal = min(fv.unicode_irregularity * 5, 1.0)
-    avatar_signal = fv.avatar_risk
+    # Typical clean handles have entropy ~2.5-3.4; random gibberish climbs past 3.8-4.5
+    entropy_signal = float(np.clip((fv.handle_entropy - 2.2) / 2.2, 0.0, 1.0))
+    scam_signal = float(np.clip(fv.scam_similarity, 0.0, 1.0))
+    unicode_signal = float(np.clip(fv.unicode_irregularity * 6.0, 0.0, 1.0))
+    avatar_signal = float(np.clip(fv.avatar_risk, 0.0, 1.0))
     empty_bio_signal = 1.0 if fv.text_length == 0 else 0.0
 
     score = (
-        0.15 * ratio_signal
-        + 0.15 * entropy_signal
-        + 0.30 * scam_signal
-        + 0.15 * unicode_signal
-        + 0.15 * avatar_signal
-        + 0.10 * empty_bio_signal
+        0.10 * ratio_signal
+        + 0.30 * entropy_signal
+        + 0.25 * scam_signal
+        + 0.20 * unicode_signal
+        + 0.10 * avatar_signal
+        + 0.05 * empty_bio_signal
     )
     return float(np.clip(score, 0.0, 1.0))
 
@@ -59,14 +55,31 @@ def _load_lgbm():
 def predict(fv: FeatureVector) -> float:
     """
     Returns P(Fake) in [0, 1].
-    Uses the trained LightGBM model if present at settings.TIER1_MODEL_PATH,
-    otherwise falls back to the transparent heuristic above.
+    Blends the trained LightGBM model with heuristic signals so sparse or
+    scrape-blocked profiles still differentiate based on handle risk.
     """
+    heuristic = _heuristic_score(fv)
     model = _load_lgbm()
-    if model is not None:
-        x = fv.as_array().reshape(1, -1)
-        return float(model.predict(x)[0])
-    return _heuristic_score(fv)
+
+    if model is None:
+        return heuristic
+
+    x = fv.as_array().reshape(1, -1)
+    lgbm_score = float(model.predict(x)[0])
+
+    # If ingestion was sparse/blocked (no bio and no follower ratio),
+    # lean more on heuristic handle signals instead of a flat LightGBM leaf.
+    is_sparse = (fv.text_length == 0 and fv.follower_ratio == 0)
+    if is_sparse:
+        blended = 0.30 * lgbm_score + 0.70 * heuristic
+    else:
+        blended = 0.70 * lgbm_score + 0.30 * heuristic
+
+    # Strong boost if handle/bio contains irregular/invalid characters
+    if fv.unicode_irregularity > 0.15:
+        blended = max(blended, 0.68)
+
+    return float(np.clip(blended, 0.0, 1.0))
 
 
 def train(X: np.ndarray, y: np.ndarray, save_path: Optional[str] = None) -> None:
@@ -75,10 +88,6 @@ def train(X: np.ndarray, y: np.ndarray, save_path: Optional[str] = None) -> None
 
     X: (n_samples, n_features) array matching FeatureVector.as_array() order
     y: (n_samples,) binary labels, 1 = fake, 0 = genuine
-
-    Example:
-        from tier1_model import train
-        train(X_train, y_train)
     """
     import lightgbm as lgb
     from sklearn.model_selection import train_test_split
