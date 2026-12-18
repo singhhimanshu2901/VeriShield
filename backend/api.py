@@ -259,30 +259,56 @@ def analyze(req: AnalyzeRequest):
                 "timestamp": now_iso,
             }
             
-        # 5. Full Tier-1 + Tier-2 analysis for successfully fetched profiles
-        escalated = tier1_score >= settings.ESCALATION_THRESHOLD
+        # 5. 3-Tier risk banding: <50% clean, 50-65% moderate, >=65% high (Tier-2 escalated)
+        escalated = tier1_score >= settings.ESCALATION_THRESHOLD  # 0.65
         forensic_verdict = None
+
         if escalated:
+            # High risk (>= 65%): run Tier-2 LLM analysis
             try:
                 verdict_obj = analyze_with_gemini(profile, fv, tier1_score)
                 if verdict_obj:
                     forensic_verdict = verdict_obj.model_dump()
                 else:
                     forensic_verdict = {
-                        "threat_type": "other",
+                        "threat_type": "high_risk",
                         "confidence": 0.0,
                         "evidence_points": ["Tier-2 response could not be validated."],
                         "recommended_action": "flag_for_review",
                     }
             except RuntimeError:
                 forensic_verdict = {
-                    "threat_type": "unknown",
+                    "threat_type": "high_risk",
                     "confidence": 0.0,
                     "evidence_points": [
                         "Tier-2 skipped: No LLM API key configured (Gemini/Groq/OpenRouter)."
                     ],
                     "recommended_action": "flag_for_review",
                 }
+        elif tier1_score >= 0.50:
+            # Moderate risk (50% - 64.9%)
+            evidence = ["Profile risk score falls in the moderate range (50%–65%)."]
+            if fv.scam_similarity > 0.15:
+                evidence.append("Bio contains keywords commonly associated with promotional or crypto scams.")
+            if fv.handle_entropy > 3.5:
+                evidence.append("Username has high randomness/entropy typical of auto-generated accounts.")
+            if fv.unicode_irregularity > 0.05:
+                evidence.append("Handle or bio contains irregular/non-standard characters.")
+
+            forensic_verdict = {
+                "threat_type": "moderate_risk",
+                "confidence": round(float(tier1_score), 2),
+                "evidence_points": evidence,
+                "recommended_action": "caution_verify",
+            }
+        else:
+            # Clean (< 50%)
+            forensic_verdict = {
+                "threat_type": "clean",
+                "confidence": round(float(1.0 - tier1_score), 2),
+                "evidence_points": ["No major suspicious indicators detected."],
+                "recommended_action": "no_action",
+            }
 
         snapshot_id = save_analysis_result(
             url=url,

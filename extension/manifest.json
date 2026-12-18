@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "VeriShield — Fake Profile Detector",
+  "version": "1.0.0",
+  "description": "One-click AI forensic check for public social media profiles using LightGBM + free-llm-router.",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": [
+    "https://verishield.onrender.com/*"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  }
+}

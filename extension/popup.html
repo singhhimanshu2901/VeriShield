@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>VeriShield</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="logo">🛡️ VERISHIELD</div>
+      <span class="badge">LIVE DOM SCAN</span>
+    </header>
+
+    <div id="site-info" class="site-info">Open a profile page & click Scan</div>
+
+    <button id="scanBtn">Scan Current Profile</button>
+
+    <div id="loader" class="hidden">Analyzing profile signals...</div>
+
+    <div id="result" class="hidden">
+      <div class="score-row">
+        <div>
+          <div class="label">RISK SCORE</div>
+          <div id="scoreVal" class="score">--%</div>
+        </div>
+        <div id="threatBadge" class="threat-badge">--</div>
+      </div>
+
+      <div class="meta-grid">
+        <div>
+          <span class="label">PLATFORM</span>
+          <div id="platformVal" class="val">--</div>
+        </div>
+        <div>
+          <span class="label">ACTION</span>
+          <div id="actionVal" class="val">--</div>
+        </div>
+      </div>
+
+      <div id="evidenceBox" class="evidence-box">
+        <div class="label">EVIDENCE</div>
+        <ul id="evidenceList"></ul>
+      </div>
+    </div>
+
+    <div id="errorBox" class="error hidden"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
