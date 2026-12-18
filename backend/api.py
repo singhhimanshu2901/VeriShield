@@ -139,6 +139,9 @@ def analyze(req: AnalyzeRequest):
             )
         else:
             profile = ingest_profile(url)
+            
+        fv = build_feature_vector(profile)
+        tier1_score = tier1_predict(fv)
 
         # 3. Handle missing / non-existent profiles explicitly
         if profile.fetch_status == "not_found":
