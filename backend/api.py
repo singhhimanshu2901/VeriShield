@@ -155,22 +155,42 @@ def analyze(req: AnalyzeRequest):
                 "timestamp": now_iso,
             }
 
-        # 4. Handle platform login-walls / JS-shell pages / scrape blocks honestly
-        #    If Instagram/X returns HTTP 200 with no description and no avatar,
-        #    we could not verify the account's existence or real content.
-        is_empty_shell = (
-            not profile.description
-            and not profile.avatar_url
-            and profile.followers is None
+        # 4. Handle platform login-walls, generic boilerplate, and non-existent JS shells
+        desc_lower = (profile.description or "").lower()
+        title_lower = (profile.title or "").lower()
+
+        generic_boilerplate = any(
+            phrase in desc_lower or phrase in title_lower
+            for phrase in [
+                "create an account or log in",
+                "log in to instagram",
+                "login • instagram",
+                "sign up for instagram",
+                "page not found",
+                "isn't available",
+            ]
         )
-        if profile.fetch_status in ("blocked", "error") or is_empty_shell:
+
+        # For Instagram/Facebook/X/LinkedIn, if we got no follower count AND no real bio
+        # (either empty or generic login text), we cannot verify the account exists.
+        is_unverified = (
+            profile.fetch_status in ("blocked", "error")
+            or generic_boilerplate
+            or (
+                req.platform in ("instagram", "facebook", "x", "linkedin")
+                and profile.followers is None
+                and (not profile.description or len(profile.description.strip()) < 15)
+            )
+        )
+
+        if is_unverified:
             verdict = {
                 "threat_type": "unverified_blocked",
                 "confidence": 0.45,
                 "evidence_points": [
-                    f"Platform '{req.platform}' did not expose public profile metadata (status: {profile.fetch_status}).",
-                    "Account existence and bio could not be confirmed via server-side fetch.",
-                    "Score reflects handle-level signals only; use Chrome extension or manual review.",
+                    f"Platform '{req.platform}' returned a login wall or generic metadata instead of a real profile for '@{handle}'.",
+                    "Account existence could not be confirmed via server-side fetch.",
+                    "Score reflects handle-level signals only; verify manually or use the Chrome extension.",
                 ],
                 "recommended_action": "flag_for_review",
             }
@@ -178,8 +198,9 @@ def analyze(req: AnalyzeRequest):
                 url=url,
                 raw_metadata={
                     "title": profile.title,
+                    "description": profile.description,
                     "fetch_status": profile.fetch_status,
-                    "is_empty_shell": is_empty_shell,
+                    "generic_boilerplate": generic_boilerplate,
                 },
                 features=fv.as_dict(),
                 tier1_score=tier1_score,
